@@ -278,11 +278,13 @@ printf '%s\n' '{"ok":true,"data":{}}'
         (&["app", "install", "--scheme", "Maple"][..], true),
         (&["-o", "json", "app", "install"], true),
         (&["app", "--non-interactive", "install"], true),
+        (&["-vo", "json", "app", "install"], true),
         (&["app", "debug", "--batch"], true),
         (&["app", "diagnose"], true),
         (&["app", "launch"], false),
         (&["-o", "json", "app", "launch"], false),
         (&["app", "--non-interactive", "uninstall"], false),
+        (&["app", "-qo", "json", "launch"], false),
         (&["app", "logs"], false),
         (&["app", "stop"], false),
     ] {
@@ -291,6 +293,7 @@ printf '%s\n' '{"ok":true,"data":{}}'
             .args(["--remote", "dev@mac.local"])
             .env("PATH", &path)
             .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
             .env("SWEETPAD_REMOTE_ROOT", root.join("remote"))
             .env("SWEETPAD_REMOTE_EXECUTABLE", root.join("receiver"))
             .env("SWEETPAD_ASKPASS_ADDR", address.to_string())

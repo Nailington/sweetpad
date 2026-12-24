@@ -123,59 +123,72 @@ impl Unlock {
             }
         }
         if interactive {
-            #[cfg(unix)]
-            for wait_ms in key_waits(100) {
-                let crate::cli::rawmode::Input::Key(key) =
-                    crate::cli::rawmode::poll_key_within(wait_ms)
-                else {
-                    break;
-                };
-                let mut buffer = [0u8; 4];
-                if let Some(input) = child.stdin.as_mut() {
-                    input
-                        .write_all(key.encode_utf8(&mut buffer).as_bytes())
-                        .map_err(|_| "remote input closed")?;
-                }
-            }
-            #[cfg(windows)]
-            for wait_ms in key_waits(50) {
-                if !crossterm::event::poll(std::time::Duration::from_millis(wait_ms))
-                    .map_err(|_| "cannot read remote input")?
-                {
-                    break;
-                }
-                if let crossterm::event::Event::Key(key) =
-                    crossterm::event::read().map_err(|_| "cannot read remote input")?
-                {
-                    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
-                    if key.kind != KeyEventKind::Release {
-                        let text = match key.code {
-                            KeyCode::Char(c)
-                                if key.modifiers.contains(KeyModifiers::CONTROL)
-                                    && c.is_ascii_alphabetic() =>
-                            {
-                                String::from(char::from(c.to_ascii_lowercase() as u8 - b'a' + 1))
-                            }
-                            KeyCode::Char(c) => c.to_string(),
-                            KeyCode::Enter => "\r".into(),
-                            KeyCode::Esc => "\x1b".into(),
-                            KeyCode::Backspace => "\x7f".into(),
-                            KeyCode::Up => "\x1b[A".into(),
-                            KeyCode::Down => "\x1b[B".into(),
-                            KeyCode::Right => "\x1b[C".into(),
-                            KeyCode::Left => "\x1b[D".into(),
-                            _ => String::new(),
-                        };
-                        if let Some(input) = child.stdin.as_mut() {
-                            input
-                                .write_all(text.as_bytes())
-                                .map_err(|_| "remote input closed")?;
-                        }
-                    }
-                }
-            }
+            relay_keys(child)?;
         }
         Ok(())
+    }
+}
+
+/// Forward what was typed locally to the remote session. The error is Windows'
+/// console failing to report input.
+#[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
+fn relay_keys(child: &mut Child) -> Result<(), String> {
+    #[cfg(unix)]
+    for wait_ms in key_waits(100) {
+        let crate::cli::rawmode::Input::Key(key) = crate::cli::rawmode::poll_key_within(wait_ms)
+        else {
+            break;
+        };
+        let mut buffer = [0u8; 4];
+        send_input(child, key.encode_utf8(&mut buffer));
+    }
+    #[cfg(windows)]
+    for wait_ms in key_waits(50) {
+        if !crossterm::event::poll(std::time::Duration::from_millis(wait_ms))
+            .map_err(|_| "cannot read remote input")?
+        {
+            break;
+        }
+        if let crossterm::event::Event::Key(key) =
+            crossterm::event::read().map_err(|_| "cannot read remote input")?
+        {
+            use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+            if key.kind != KeyEventKind::Release {
+                let text = match key.code {
+                    KeyCode::Char(c)
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && c.is_ascii_alphabetic() =>
+                    {
+                        String::from(char::from(c.to_ascii_lowercase() as u8 - b'a' + 1))
+                    }
+                    KeyCode::Char(c) => c.to_string(),
+                    KeyCode::Enter => "\r".into(),
+                    KeyCode::Esc => "\x1b".into(),
+                    KeyCode::Backspace => "\x7f".into(),
+                    KeyCode::Tab => "\t".into(),
+                    KeyCode::Up => "\x1b[A".into(),
+                    KeyCode::Down => "\x1b[B".into(),
+                    KeyCode::Right => "\x1b[C".into(),
+                    KeyCode::Left => "\x1b[D".into(),
+                    KeyCode::Home => "\x1b[H".into(),
+                    KeyCode::End => "\x1b[F".into(),
+                    KeyCode::Delete => "\x1b[3~".into(),
+                    _ => String::new(),
+                };
+                send_input(child, &text);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A failed write means the remote command is exiting. Stop sending, and leave
+/// the session loop to report its real exit status.
+fn send_input(child: &mut Child, text: &str) {
+    if let Some(input) = child.stdin.as_mut()
+        && input.write_all(text.as_bytes()).is_err()
+    {
+        child.stdin.take();
     }
 }
 
@@ -302,6 +315,34 @@ mod tests {
         assert!(!command.contains("secret"));
         assert!(command.find("stty -echo").unwrap() < command.find("printf").unwrap());
         assert!(command.contains("__unlock-keychain"));
+    }
+    #[test]
+    fn a_tick_waits_only_for_its_first_key() {
+        let waits: Vec<i32> = key_waits(100).collect();
+        assert_eq!(waits.len(), KEYS_PER_TICK);
+        assert_eq!(waits[0], 100);
+        assert!(waits[1..].iter().all(|wait| *wait == 0));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn typing_after_the_remote_exits_keeps_its_exit_status() {
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "exec 0<&-; echo closed; read -r _ < /dev/null; exit 3",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        send_input(&mut child, "q");
+        assert!(child.stdin.is_none());
+        send_input(&mut child, "q");
+        assert_eq!(child.wait().unwrap().code(), Some(3));
     }
     #[test]
     fn relay_preserves_output_and_strips_only_the_exact_handshake() {

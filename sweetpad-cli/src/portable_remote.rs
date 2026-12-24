@@ -325,12 +325,24 @@ pub(crate) fn needs_keychain(args: &[String]) -> bool {
         return false;
     };
     let action = action_after_flags(args);
-    // Not checked for `run` and `app`, where it could be an app's own argument.
-    let prints_only = || {
-        args.iter()
-            .take_while(|arg| *arg != "--")
-            .any(|arg| arg == "--show-command")
+    let typed = |flag: &str| {
+        let mut iter = args.iter().take_while(|arg| *arg != "--");
+        while let Some(arg) = iter.next() {
+            if arg == flag {
+                return true;
+            }
+            // '--arg' hands its value to the app, whatever it looks like.
+            if arg == "--arg" {
+                iter.next();
+            }
+        }
+        false
     };
+    // Windows forwards these to the Mac, which only prints the help.
+    if typed("--help") || typed("-h") {
+        return false;
+    }
+    let prints_only = || typed("--show-command");
     match name {
         "run" => true,
         "app" => matches!(
@@ -338,8 +350,8 @@ pub(crate) fn needs_keychain(args: &[String]) -> bool {
             None | Some("run" | "install" | "debug" | "diagnose")
         ),
         "archive" => !prints_only(),
-        "build" => !matches!(action, Some("logs" | "diagnostics")) && !prints_only(),
-        "test" => !matches!(action, Some("attachments" | "output")) && !prints_only(),
+        "build" => matches!(action, None | Some("start")) && !prints_only(),
+        "test" => matches!(action, None | Some("run" | "build")) && !prints_only(),
         _ => false,
     }
 }
@@ -462,7 +474,9 @@ fn run_session_options(
                 if let Some(unlock) = unlock.as_mut() {
                     unlock.tick(&mut child, interactive)?;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                // Relaying keys already waits for input, so pause only briefly.
+                let relaying = interactive && unlock.is_some();
+                std::thread::sleep(Duration::from_millis(if relaying { 10 } else { 100 }));
             }
         })();
         if result.is_err() {
@@ -545,7 +559,7 @@ fn parse(argv: &[String]) -> Result<Parsed, String> {
         } else if arg == "--non-interactive" {
             non_interactive = true;
             forwarded.push(arg.clone());
-        } else if arg == "-o" || arg == "--output" {
+        } else if arg == "-o" || arg == "--output" || clustered_output_flag(arg) {
             index += 1;
             let value = argv
                 .get(index)
@@ -607,7 +621,9 @@ fn registry_args(args: &[String]) -> Vec<String> {
     let mut result = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if matches!(arg.as_str(), "-o" | "--output" | "--developer-dir") {
+        if matches!(arg.as_str(), "-o" | "--output" | "--developer-dir")
+            || clustered_output_flag(arg)
+        {
             iter.next();
         } else if !(matches!(
             arg.as_str(),
@@ -795,6 +811,9 @@ enum Workspace {
 fn resource(args: &[String]) -> Option<(&str, Option<&str>)> {
     let mut iter = args.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
+        if arg == "--" {
+            return None;
+        }
         if matches!(arg, "-o" | "--output" | "--developer-dir") || clustered_output_flag(arg) {
             iter.next();
             continue;
@@ -1006,7 +1025,8 @@ fn inputs(args: &[String], cwd: &Path) -> Result<Vec<PathBuf>, String> {
         if matches!(
             arg,
             "-o" | "--output" | "--developer-dir" | "--target" | "--output-file"
-        ) {
+        ) || clustered_output_flag(arg)
+        {
             iter.next();
         } else if !arg.starts_with('-') {
             positional.push(arg);
@@ -2025,6 +2045,8 @@ mod tests {
             "run",
             "run --detach --scheme Maple",
             "run --arg --show-command",
+            "run --arg --help",
+            "app install -- --help",
             "archive --scheme Maple",
             "app",
             "app run",
@@ -2081,6 +2103,14 @@ mod tests {
             "build --scheme Maple logs",
             "build -o json diagnostics",
             "build --show-command",
+            "build help",
+            "build log",
+            "test help",
+            "build --help",
+            "run -h",
+            "app install --help",
+            "-- app launch",
+            "-- build logs",
             "test attachments",
             "test output",
             "test --json output",
@@ -2125,6 +2155,13 @@ mod tests {
                     );
                 }
             }
+        }
+        for short in cli
+            .get_arguments()
+            .filter(|arg| arg.is_global_set() && !arg.get_action().takes_values())
+            .filter_map(clap::Arg::get_short)
+        {
+            assert!(clustered_output_flag(&format!("-{short}o")), "-{short}o");
         }
     }
 
@@ -2227,6 +2264,8 @@ mod tests {
 
     #[test]
     fn windows_output_modes_match_global_precedence() {
+        let args = ["-vo", "json", "app", "install"].map(str::to_string);
+        assert!(parse(&args).unwrap().json);
         let args = ["-o", "ndjson", "remote", "list", "--json"].map(str::to_string);
         let parsed = parse(&args).unwrap();
         assert!(parsed.ndjson);
