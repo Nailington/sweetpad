@@ -93,12 +93,18 @@ pub enum Input {
 /// to [`Input::Closed`].
 #[must_use]
 pub fn poll_key() -> Input {
-    // Wait up to ~0.1s for stdin to be readable *before* reading, so the read never
+    poll_key_within(STDIN_POLL_MS)
+}
+
+/// [`poll_key`] with its own wait; 0 takes only a key that is already there.
+#[must_use]
+pub fn poll_key_within(timeout_ms: i32) -> Input {
+    // Wait up to `timeout_ms` for stdin to be readable *before* reading, so the read never
     // blocks when the caller hasn't enabled raw mode (where VMIN/VTIME would bound
     // it). The build's Ctrl-C watcher runs without raw mode on the interactive
     // `--hot` path; a bare blocking read there wedges its loop in canonical mode and
     // hangs the join after the build. Nothing readable this tick → [`Input::Idle`].
-    if !readable(STDIN_POLL_MS) {
+    if !readable(timeout_ms) {
         return Input::Idle;
     }
     let mut buf = [0u8; 1];

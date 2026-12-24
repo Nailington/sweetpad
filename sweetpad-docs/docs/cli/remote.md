@@ -89,11 +89,13 @@ The password commands also accept raw SSH targets. `--stdin` reads a single pass
 manager integration; passwords are never accepted as command arguments. Credentials are scoped to the SSH target and
 port, so renaming a saved Mac preserves them and a different target or port uses separate credentials.
 
-Before `build`, `run`, `test`, or `archive`, SweetPad uses a saved keychain password, or defaults to the saved SSH login
-password when no separate keychain password exists. It unlocks `~/Library/Keychains/login.keychain-db` in the same SSH
-session as the command. No password is sent if neither credential is saved. A rejected keychain password stops the build
-and explains how to save an override; it never falls back to printing or storing the password in a file. This does not
-copy the keychain database or change its timeout, private-key access permissions, signing team, or certificates.
+Before a command that builds and signs (`build`, `run`, `test`, `archive`, `app run`, `app install`, `app debug`, or
+`app diagnose`), SweetPad uses a saved keychain password, or defaults to the saved SSH login password when no separate
+keychain password exists. SweetPad unlocks `~/Library/Keychains/login.keychain-db` in the same SSH session as the
+command. No password is sent if neither credential is saved, or for commands that don't sign, such as `app launch` and
+`app logs`. A rejected keychain password stops the build and explains how to save an override; it never falls back to
+printing or storing the password in a file. This does not copy the keychain database or change its timeout, private-key
+access permissions, signing team, or certificates.
 
 Install the updated CLI on **both** machines. The Mac helper reads the credential through the encrypted SSH stream and
 uses native Keychain APIs, keeping it out of process arguments. The local client waits for terminal echo to be disabled

@@ -6,6 +6,16 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use zeroize::{Zeroize, Zeroizing};
 
+/// How much typed input one tick forwards. The session loop sleeps between
+/// ticks, so a key at a time would make typing into `app debug`'s lldb crawl.
+const KEYS_PER_TICK: usize = 64;
+
+/// The wait before each key of a tick. Only the first is waited for, so steady
+/// typing can't hold up the session loop's interrupt and exit checks.
+fn key_waits<T: Default + Clone>(first: T) -> impl Iterator<Item = T> {
+    std::iter::once(first).chain(std::iter::repeat_n(T::default(), KEYS_PER_TICK - 1))
+}
+
 pub(crate) struct Unlock {
     password: Zeroizing<String>,
     marker: String,
@@ -114,7 +124,12 @@ impl Unlock {
         }
         if interactive {
             #[cfg(unix)]
-            if let crate::cli::rawmode::Input::Key(key) = crate::cli::rawmode::poll_key() {
+            for wait_ms in key_waits(100) {
+                let crate::cli::rawmode::Input::Key(key) =
+                    crate::cli::rawmode::poll_key_within(wait_ms)
+                else {
+                    break;
+                };
                 let mut buffer = [0u8; 4];
                 if let Some(input) = child.stdin.as_mut() {
                     input
@@ -123,9 +138,12 @@ impl Unlock {
                 }
             }
             #[cfg(windows)]
-            if crossterm::event::poll(std::time::Duration::from_millis(50))
-                .map_err(|_| "cannot read remote input")?
-            {
+            for wait_ms in key_waits(50) {
+                if !crossterm::event::poll(std::time::Duration::from_millis(wait_ms))
+                    .map_err(|_| "cannot read remote input")?
+                {
+                    break;
+                }
                 if let crossterm::event::Event::Key(key) =
                     crossterm::event::read().map_err(|_| "cannot read remote input")?
                 {

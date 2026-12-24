@@ -220,3 +220,107 @@ printf '%s\n' '{"ok":true,"data":{"devices":[]}}'
     assert!(!String::from_utf8_lossy(&output.stdout).contains("p@ss word"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// The broker stands in for the credential store, so this needs no Secret
+/// Service and no real password.
+#[cfg(unix)]
+#[test]
+fn only_signing_commands_send_the_keychain_password_to_the_mac() {
+    use std::os::unix::fs::PermissionsExt;
+    const SECRET: &str = "fake keychain '$ ü";
+    let root = std::env::temp_dir().join(format!("sweetpad-unlock-scope-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::create_dir_all(root.join("project")).unwrap();
+    std::fs::write(root.join("project/sweetpad.toml"), "").unwrap();
+    let script = |path: &str, body: &str| {
+        std::fs::write(root.join(path), body).unwrap();
+        std::fs::set_permissions(root.join(path), std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script(
+        "bin/ssh",
+        r#"#!/bin/sh
+printf '%s\n' "$@" >> "$TEST_ARGUMENTS"
+for arg do command=$arg; done
+exec sh -c "$command"
+"#,
+    );
+    script(
+        "receiver",
+        r#"#!/bin/sh
+if [ "$1" = __unlock-keychain ]; then
+  IFS= read -r frame
+  printf '%s' "$frame" > "$TEST_FRAME"
+  exit 0
+fi
+printf '%s\n' "$@" > "$TEST_COMMAND"
+printf '%s\n' '{"ok":true,"data":{}}'
+"#,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (asked, requests) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            asked
+                .send(serde_json::from_str::<serde_json::Value>(&request).unwrap())
+                .unwrap();
+            writeln!(stream, "{}", serde_json::json!({ "answer": SECRET })).unwrap();
+        }
+    });
+    let inherited = std::env::var("PATH").unwrap_or_default();
+    let path = format!("{}/bin:{inherited}", root.display());
+    let frame = root.join("frame");
+    let ran = root.join("command");
+    for (args, signs) in [
+        (&["app", "install", "--scheme", "Maple"][..], true),
+        (&["-o", "json", "app", "install"], true),
+        (&["app", "--non-interactive", "install"], true),
+        (&["app", "debug", "--batch"], true),
+        (&["app", "diagnose"], true),
+        (&["app", "launch"], false),
+        (&["-o", "json", "app", "launch"], false),
+        (&["app", "--non-interactive", "uninstall"], false),
+        (&["app", "logs"], false),
+        (&["app", "stop"], false),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sweetpad"))
+            .args(args)
+            .args(["--remote", "dev@mac.local"])
+            .env("PATH", &path)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("SWEETPAD_REMOTE_ROOT", root.join("remote"))
+            .env("SWEETPAD_REMOTE_EXECUTABLE", root.join("receiver"))
+            .env("SWEETPAD_ASKPASS_ADDR", address.to_string())
+            .env("SWEETPAD_ASKPASS_TOKEN", "integration-token")
+            .env("TEST_ARGUMENTS", root.join("arguments"))
+            .env("TEST_FRAME", &frame)
+            .env("TEST_COMMAND", &ran)
+            .current_dir(root.join("project"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        assert!(ran.exists(), "{args:?} never reached the Mac");
+        std::fs::remove_file(&ran).unwrap();
+        let keychain_requests = requests
+            .try_iter()
+            .filter(|request| request["kind"] == "keychain")
+            .count();
+        assert_eq!(keychain_requests, usize::from(signs), "{args:?}");
+        assert_eq!(frame.exists(), signs, "{args:?}");
+        if signs {
+            let sent = std::fs::read_to_string(&frame).unwrap();
+            assert_eq!(serde_json::from_str::<String>(&sent).unwrap(), SECRET);
+            std::fs::remove_file(&frame).unwrap();
+        }
+        assert!(!stderr.contains(SECRET), "{args:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(SECRET));
+    }
+    let arguments = std::fs::read_to_string(root.join("arguments")).unwrap();
+    assert!(!arguments.contains(SECRET));
+    std::fs::remove_dir_all(root).unwrap();
+}

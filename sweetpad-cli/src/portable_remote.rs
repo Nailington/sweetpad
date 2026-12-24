@@ -269,11 +269,77 @@ pub(crate) fn run_build_session(
     run_session_options(mac, command, interactive, &[], unlock)
 }
 
+/// Flags that take their value as the next argument, among those `app`, `build`
+/// and `test` accept before their action. This client also runs on Windows,
+/// without the clap grammar; a Unix test checks the list against it.
+const ACTION_VALUE_FLAGS: [&str; 15] = [
+    "-o",
+    "--output",
+    "--developer-dir",
+    "--workspace",
+    "--project",
+    "--scheme",
+    "--configuration",
+    "--destination",
+    "--on",
+    "--sdk",
+    "--only-testing",
+    "--skip-testing",
+    "--result-bundle",
+    "--junit",
+    "--retry-flaky",
+];
+
+/// Whether `arg` is '-o' behind other short flags, as in `-vo json`.
+fn clustered_output_flag(arg: &str) -> bool {
+    arg.strip_prefix('-')
+        .and_then(|flags| flags.strip_suffix('o'))
+        .is_some_and(|flags| !flags.is_empty() && flags.chars().all(|c| matches!(c, 'v' | 'q')))
+}
+
+/// The action typed after the resource, past any flags between the two:
+/// `install` in `app -o json install`.
+fn action_after_flags(args: &[String]) -> Option<&str> {
+    let mut positionals = 0;
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            return None;
+        }
+        if ACTION_VALUE_FLAGS.contains(&arg) || clustered_output_flag(arg) {
+            iter.next();
+        } else if !arg.starts_with('-') {
+            positionals += 1;
+            if positionals == 2 {
+                return Some(arg);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a command builds and signs, so its session needs the login keychain.
+/// Everything else must run without being sent the password.
 pub(crate) fn needs_keychain(args: &[String]) -> bool {
-    match resource(args) {
-        Some(("run" | "archive", _) | ("app", None | Some("run"))) => true,
-        Some(("build", action)) => !matches!(action, Some("logs" | "diagnostics")),
-        Some(("test", action)) => !matches!(action, Some("list" | "results" | "logs" | "coverage")),
+    let Some((name, _)) = resource(args) else {
+        return false;
+    };
+    let action = action_after_flags(args);
+    // Not checked for `run` and `app`, where it could be an app's own argument.
+    let prints_only = || {
+        args.iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--show-command")
+    };
+    match name {
+        "run" => true,
+        "app" => matches!(
+            action,
+            None | Some("run" | "install" | "debug" | "diagnose")
+        ),
+        "archive" => !prints_only(),
+        "build" => !matches!(action, Some("logs" | "diagnostics")) && !prints_only(),
+        "test" => !matches!(action, Some("attachments" | "output")) && !prints_only(),
         _ => false,
     }
 }
@@ -729,7 +795,7 @@ enum Workspace {
 fn resource(args: &[String]) -> Option<(&str, Option<&str>)> {
     let mut iter = args.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
-        if matches!(arg, "-o" | "--output" | "--developer-dir") {
+        if matches!(arg, "-o" | "--output" | "--developer-dir") || clustered_output_flag(arg) {
             iter.next();
             continue;
         }
@@ -1941,6 +2007,124 @@ mod tests {
                 workspace(&command.into_iter().map(str::to_string).collect::<Vec<_>>()),
                 Workspace::Snapshot
             );
+        }
+    }
+
+    fn unlocks(command: &str) -> bool {
+        needs_keychain(
+            &command
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn commands_that_build_and_sign_unlock_the_keychain() {
+        for command in [
+            "run",
+            "run --detach --scheme Maple",
+            "run --arg --show-command",
+            "archive --scheme Maple",
+            "app",
+            "app run",
+            "app install",
+            "app install --scheme Maple --on TEST-UDID -o json --non-interactive",
+            "app debug --mac",
+            "app diagnose --mac",
+            "build",
+            "build start",
+            "build --scheme logs",
+            "build -- logs",
+            "build -- --show-command",
+            "test",
+            "test run",
+            "test build",
+            "test --only-testing output",
+            // Global flags parse on either side of the resource.
+            "-o json app install",
+            "--output=json --non-interactive app install",
+            "--developer-dir /Applications/Xcode.app -v app install",
+            "app --non-interactive install",
+            "app -o json install",
+            "app --developer-dir /Applications/Xcode.app debug",
+            "-q app --json diagnose",
+            "-vo json app install",
+            "app -qo json install",
+        ] {
+            assert!(unlocks(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn commands_that_do_not_sign_never_receive_the_password() {
+        for command in [
+            "",
+            "app launch",
+            "app launch --scheme install",
+            "app logs",
+            "app stop",
+            "app uninstall",
+            "app open-url install://debug",
+            "app container",
+            "app screenshot",
+            "app sample",
+            "app ui tree",
+            "-o json app launch",
+            "app -o json launch",
+            "app --non-interactive uninstall",
+            "-vo json app launch",
+            "app -qo json launch",
+            "--developer-dir install app stop",
+            "build logs",
+            "build diagnostics",
+            "build --scheme Maple logs",
+            "build -o json diagnostics",
+            "build --show-command",
+            "test attachments",
+            "test output",
+            "test --json output",
+            "test --show-command",
+            "archive --show-command",
+            "clean",
+            "devices",
+            "device info install",
+            "settings show",
+            "simulator open",
+            "status",
+            "bsp init",
+        ] {
+            assert!(!unlocks(command), "{command}");
+        }
+    }
+
+    /// A value flag missing from the list would have its value read as the
+    /// action, and `build --new-flag logs` would lose its unlock.
+    #[cfg(unix)]
+    #[test]
+    fn action_value_flags_match_the_cli_grammar() {
+        use clap::CommandFactory;
+        let mut cli = crate::cli::Cli::command();
+        cli.build();
+        for name in ["app", "build", "test"] {
+            let resource = cli.find_subcommand(name).unwrap();
+            for arg in resource.get_arguments() {
+                // `parse` takes these two out before the command is classified.
+                if !arg.get_action().takes_values()
+                    || arg.is_positional()
+                    || matches!(arg.get_id().as_str(), "remote" | "chdir")
+                {
+                    continue;
+                }
+                let long = arg.get_long().map(|long| format!("--{long}"));
+                let short = arg.get_short().map(|short| format!("-{short}"));
+                for flag in long.into_iter().chain(short) {
+                    assert!(
+                        ACTION_VALUE_FLAGS.contains(&flag.as_str()),
+                        "{name} takes a value for {flag}"
+                    );
+                }
+            }
         }
     }
 
